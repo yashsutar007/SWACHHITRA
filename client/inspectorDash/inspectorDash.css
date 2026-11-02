@@ -1352,8 +1352,21 @@ a {
   background: var(--red);
 }
 
-.legend-dot.red {
-  background: var(--red);
+.legend-dot.red,
+.legend-dot.complaint-open {
+  background: #c83d3d;
+}
+
+.legend-dot.complaint-progress {
+  background: #d58a13;
+}
+
+.legend-dot.complaint-resolved {
+  background: #2f8a4b;
+}
+
+.legend-dot.complaint-cancelled {
+  background: #718096;
 }
 
 .legend-dot.olive {

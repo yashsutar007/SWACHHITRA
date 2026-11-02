@@ -278,6 +278,37 @@ CREATE TABLE IF NOT EXISTS `route_assignments` (
   CONSTRAINT `fk_assignments_vehicle` FOREIGN KEY (`vehicle_id`) REFERENCES `vehicles` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `vehicle_service_events` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `assignment_id` bigint unsigned NOT NULL,
+  `route_id` bigint unsigned NOT NULL,
+  `vehicle_id` bigint unsigned NOT NULL,
+  `driver_id` bigint unsigned NOT NULL,
+  `reported_by_user_id` bigint unsigned NOT NULL,
+  `inspector_user_id` bigint unsigned NOT NULL,
+  `event_type` enum('truck_full','vehicle_damaged','engine_off','route_delay') COLLATE utf8mb4_unicode_ci NOT NULL,
+  `details` varchar(1000) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `delay_minutes` int unsigned DEFAULT NULL,
+  `status` enum('reported','reassigned','resolved','cancelled') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'reported',
+  `replacement_assignment_id` bigint unsigned DEFAULT NULL,
+  `reported_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `reassigned_at` datetime DEFAULT NULL,
+  `resolved_at` datetime DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_vse_assignment_status` (`assignment_id`,`status`),
+  KEY `idx_vse_route_status_created` (`route_id`,`status`,`created_at`),
+  KEY `idx_vse_inspector_status` (`inspector_user_id`,`status`),
+  CONSTRAINT `fk_vse_assignment` FOREIGN KEY (`assignment_id`) REFERENCES `route_assignments` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_vse_route` FOREIGN KEY (`route_id`) REFERENCES `routes` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_vse_vehicle` FOREIGN KEY (`vehicle_id`) REFERENCES `vehicles` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_vse_driver` FOREIGN KEY (`driver_id`) REFERENCES `drivers` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_vse_reported_user` FOREIGN KEY (`reported_by_user_id`) REFERENCES `users` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_vse_inspector` FOREIGN KEY (`inspector_user_id`) REFERENCES `users` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT `fk_vse_replacement_assignment` FOREIGN KEY (`replacement_assignment_id`) REFERENCES `route_assignments` (`id`) ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `collections` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `route_id` bigint unsigned NOT NULL,

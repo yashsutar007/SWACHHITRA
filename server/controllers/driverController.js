@@ -2,6 +2,10 @@
 
 const db = require("../config/db");
 const { sendCitizenPush } = require("../services/citizenWebPush");
+const {
+    notifyCitizensOfServiceEvent,
+    dispatchCitizenPushQueue
+} = require("../services/vehicleServiceEvents");
 
 function asNumber(value) {
     if (value === null || value === undefined || value === "") {
@@ -229,7 +233,14 @@ async function getMyAssignments(req, res) {
                 v.vehicle_number,
                 v.registration_number,
                 v.vehicle_type,
-                v.status AS vehicle_status
+                v.status AS vehicle_status,
+                EXISTS (
+                    SELECT 1
+                    FROM vehicle_service_events vse
+                    WHERE vse.assignment_id = ra.id
+                      AND vse.status = 'reported'
+                      AND vse.event_type IN ('truck_full', 'vehicle_damaged', 'engine_off')
+                ) AS has_blocking_service_event
             FROM route_assignments ra
             INNER JOIN routes r
                 ON r.id = ra.route_id
@@ -343,7 +354,8 @@ async function getMyAssignments(req, res) {
                     registrationNumber: row.registration_number,
                     type: row.vehicle_type,
                     status: row.vehicle_status
-                }
+                },
+                hasBlockingServiceEvent: Boolean(row.has_blocking_service_event)
             }))
         });
     } catch (error) {
@@ -618,6 +630,22 @@ async function startMyAssignment(req, res) {
             await connection.rollback();
             return res.status(409).json({ success: false, message: "The assigned vehicle is not operational." });
         }
+        const [blockingEvents] = await connection.execute(
+            `SELECT id FROM vehicle_service_events
+             WHERE assignment_id = ?
+               AND status = 'reported'
+               AND event_type IN ('truck_full', 'vehicle_damaged', 'engine_off')
+             LIMIT 1 FOR UPDATE`,
+            [assignmentId]
+        );
+        if (blockingEvents.length) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: "VEHICLE_SERVICE_EVENT_PENDING",
+                message: "This route is paused while the Inspector reviews the truck-full or vehicle-issue report. Wait for reassignment before continuing."
+            });
+        }
 
         await connection.execute(
             `UPDATE route_assignments SET status = 'active', started_at = COALESCE(started_at, NOW()) WHERE id = ?`,
@@ -672,10 +700,18 @@ async function updateMyStop(req, res) {
         }
         const [rows] = await connection.execute(
             `SELECT rs.id, rs.route_id, rs.status AS stop_status, r.ward_id,
-                    ra.id AS assignment_id, ra.vehicle_id, ra.status AS assignment_status
+                    ra.id AS assignment_id, ra.vehicle_id, ra.status AS assignment_status,
+                    v.status AS vehicle_status,
+                    EXISTS (
+                        SELECT 1 FROM vehicle_service_events vse
+                        WHERE vse.assignment_id = ra.id
+                          AND vse.status = 'reported'
+                          AND vse.event_type IN ('truck_full', 'vehicle_damaged', 'engine_off')
+                    ) AS has_blocking_service_event
              FROM route_stops rs
              INNER JOIN routes r ON r.id = rs.route_id
              INNER JOIN route_assignments ra ON ra.route_id = r.id
+             INNER JOIN vehicles v ON v.id = ra.vehicle_id
              WHERE rs.id = ? AND ra.driver_id = ? AND ra.unassigned_at IS NULL
                AND ra.status IN ('active', 'delayed')
              ORDER BY ra.id DESC LIMIT 1 FOR UPDATE`,
@@ -685,6 +721,15 @@ async function updateMyStop(req, res) {
         if (!stop) {
             await connection.rollback();
             return res.status(404).json({ success: false, message: "Stop not found on an active assignment belonging to this Driver." });
+        }
+        if (["maintenance", "inactive"].includes(String(stop.vehicle_status).toLowerCase()) ||
+            Boolean(stop.has_blocking_service_event)) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: "VEHICLE_SERVICE_EVENT_PENDING",
+                message: "Collection updates are paused until the Inspector reviews the vehicle issue and assigns the remaining route."
+            });
         }
         if (!["pending", "in_progress"].includes(stop.stop_status)) {
             await connection.rollback();
@@ -743,31 +788,103 @@ async function updateMyStop(req, res) {
     }
 }
 
+async function getActiveInspectorRecipient(connection, assignment) {
+    const [rows] = await connection.execute(
+        `SELECT u.id AS inspector_user_id, p.full_name AS inspector_name
+         FROM users u
+         INNER JOIN user_profiles p ON p.user_id = u.id
+         INNER JOIN divisions divs
+            ON divs.id = p.division_id AND divs.status = 'active'
+         INNER JOIN wards w
+            ON w.id = p.ward_id
+           AND w.division_id = p.division_id
+           AND w.status = 'active'
+         INNER JOIN zones z
+            ON z.id = w.zone_id AND z.status = 'active'
+         WHERE u.role = 'sanitary_inspector'
+           AND u.status = 'active'
+           AND p.ward_id = ?
+           AND p.division_id = ?
+         ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, u.id ASC
+         LIMIT 1 FOR UPDATE`,
+        [Number(assignment.ward_id), Number(assignment.division_id), Number(assignment.assigned_by)]
+    );
+    return rows[0] || null;
+}
+
+async function hasOpenBlockingServiceEvent(connection, assignmentId) {
+    const [rows] = await connection.execute(
+        `SELECT id, event_type
+         FROM vehicle_service_events
+         WHERE assignment_id = ?
+           AND status = 'reported'
+           AND event_type IN ('truck_full', 'vehicle_damaged', 'engine_off')
+         LIMIT 1 FOR UPDATE`,
+        [Number(assignmentId)]
+    );
+    return rows[0] || null;
+}
+
 async function reportMyAssignmentDelay(req, res) {
     const assignmentId = validPositiveId(req.params.assignmentId);
     const delayMinutes = validDelayMinutes(req.body?.delayMinutes);
-    const reason = String(req.body?.reason || "").trim().slice(0, 1000);
-    if (!assignmentId) return res.status(400).json({ success: false, message: "Invalid assignment ID." });
-    if (!delayMinutes) return res.status(400).json({ success: false, message: "Delay must be between 1 and 1440 minutes." });
-    if (!reason) return res.status(400).json({ success: false, message: "Enter a reason for the delay." });
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (!assignmentId) return res.status(400).json({ success: false, message: 'Invalid assignment ID.' });
+    if (!delayMinutes) return res.status(400).json({ success: false, message: 'Delay must be between 1 and 1440 minutes.' });
+    if (reason.length < 5) return res.status(400).json({ success: false, message: 'Enter a delay reason of at least 5 characters.' });
 
     const connection = await db.getConnection();
+    let citizenPushQueue = [];
+    let citizenNotificationsCreated = 0;
     try {
         await connection.beginTransaction();
         const driver = await getLinkedDriver(Number(req.currentUser?.id));
-        if (!driver || driver.driver_status === "inactive") {
+        if (!driver || driver.driver_status === 'inactive') {
             await connection.rollback();
-            return res.status(403).json({ success: false, message: "An active Driver account is required." });
+            return res.status(403).json({ success: false, message: 'An active Driver account is required.' });
         }
         const assignment = await loadOwnedAssignment(connection, assignmentId, Number(driver.id));
-        if (!assignment || !["assigned", "active", "delayed"].includes(assignment.assignment_status)) {
+        if (!assignment || !['assigned', 'active', 'delayed'].includes(assignment.assignment_status)) {
             await connection.rollback();
-            return res.status(404).json({ success: false, message: "An open assignment belonging to this Driver was not found." });
+            return res.status(404).json({ success: false, message: 'An open assignment belonging to this Driver was not found.' });
         }
-        if (["completed", "cancelled"].includes(assignment.route_status)) {
+        if (['completed', 'cancelled'].includes(assignment.route_status)) {
             await connection.rollback();
-            return res.status(409).json({ success: false, message: "A completed or cancelled route cannot be delayed." });
+            return res.status(409).json({ success: false, message: 'A completed or cancelled route cannot be delayed.' });
         }
+        const blockingEvent = await hasOpenBlockingServiceEvent(connection, assignmentId);
+        if (blockingEvent) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: 'VEHICLE_SERVICE_EVENT_PENDING',
+                message: 'A truck-full or vehicle-issue report is already awaiting Inspector action.'
+            });
+        }
+        const [existingDelay] = await connection.execute(
+            `SELECT id FROM vehicle_service_events
+             WHERE assignment_id = ? AND event_type = 'route_delay' AND status = 'reported'
+             LIMIT 1 FOR UPDATE`,
+            [assignmentId]
+        );
+        if (existingDelay.length) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: 'ROUTE_DELAY_REPORT_PENDING',
+                message: 'A delay report for this assignment is already awaiting Inspector review.'
+            });
+        }
+
+        const inspector = await getActiveInspectorRecipient(connection, assignment);
+        if (!inspector) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                message: 'No active Sanitary Inspector is assigned to this Ward. Contact the Assistant Commissioner.'
+            });
+        }
+
         await connection.execute(`UPDATE route_assignments SET status = 'delayed' WHERE id = ?`, [assignmentId]);
         await connection.execute(
             `UPDATE routes SET status = 'delayed', delay_minutes = GREATEST(delay_minutes, ?) WHERE id = ?`,
@@ -777,19 +894,46 @@ async function reportMyAssignmentDelay(req, res) {
             `UPDATE vehicles SET status = 'delayed' WHERE id = ? AND status NOT IN ('maintenance', 'inactive')`,
             [assignment.vehicle_id]
         );
+
+        await connection.execute(
+            `INSERT INTO vehicle_service_events
+                (assignment_id, route_id, vehicle_id, driver_id, reported_by_user_id,
+                 inspector_user_id, event_type, details, delay_minutes)
+             VALUES (?, ?, ?, ?, ?, ?, 'route_delay', ?, ?)`,
+            [assignmentId, Number(assignment.route_id), Number(assignment.vehicle_id),
+             Number(driver.id), Number(req.currentUser.id), Number(inspector.inspector_user_id),
+             reason, delayMinutes]
+        );
         await connection.execute(
             `INSERT INTO notifications
                 (recipient_user_id, title, message, notification_type, priority, related_route_id)
              VALUES (?, ?, ?, 'driver_delay_report', 'high', ?)`,
-            [assignment.assigned_by, "Driver reported a route delay",
-             `Driver ${driver.full_name} reported a ${delayMinutes}-minute delay for assignment ${assignmentId}. Reason: ${reason}`,
-             assignment.route_id]
+            [Number(inspector.inspector_user_id), 'Driver reported a route delay',
+             `Driver ${driver.full_name} reported an approximately ${delayMinutes}-minute delay for ${assignment.route_code || `route ${assignment.route_id}`}. Reason: ${reason}`,
+             Number(assignment.route_id)]
         );
+
+        const citizenNotice = await notifyCitizensOfServiceEvent(connection, {
+            routeId: Number(assignment.route_id),
+            eventType: 'route_delay',
+            delayMinutes,
+            issueDetails: reason
+        });
+        citizenNotificationsCreated = citizenNotice.created;
+        citizenPushQueue = citizenNotice.pushQueue;
+
         await connection.commit();
-        return res.json({ success: true, message: "Delay report sent to the assigning official.", delayMinutes });
+        void dispatchCitizenPushQueue(citizenPushQueue);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        return res.status(201).json({
+            success: true,
+            message: 'Delay report sent to the Inspector and affected nearby Citizens.',
+            delayMinutes,
+            citizenNotificationsCreated
+        });
     } catch (error) {
         try { await connection.rollback(); } catch {}
-        return sendDatabaseError(res, "Unable to report this delay.", error);
+        return sendDatabaseError(res, 'Unable to report this delay.', error);
     } finally {
         connection.release();
     }
@@ -805,212 +949,233 @@ async function reportMyAssignmentDelay(req, res) {
  */
 async function reportMyTruckFull(req, res) {
     const assignmentId = validPositiveId(req.params.assignmentId);
-    if (!assignmentId) {
-        return res.status(400).json({ success: false, message: "Invalid assignment ID." });
-    }
+    if (!assignmentId) return res.status(400).json({ success: false, message: 'Invalid assignment ID.' });
 
     const userId = Number(req.currentUser?.id);
     if (!Number.isSafeInteger(userId) || userId <= 0) {
-        return res.status(401).json({ success: false, message: "Authentication required." });
+        return res.status(401).json({ success: false, message: 'Authentication required.' });
     }
 
     const connection = await db.getConnection();
+    let citizenPushQueue = [];
+    let citizenNotificationsCreated = 0;
     try {
         await connection.beginTransaction();
-
-        const [driverRows] = await connection.execute(
-            `SELECT d.id, d.user_id, d.full_name, d.assigned_ward_id,
-                    d.status AS driver_status, u.status AS user_status
-             FROM drivers d
-             INNER JOIN users u ON u.id = d.user_id
-             WHERE d.user_id = ? AND u.role = 'driver'
-             LIMIT 1 FOR UPDATE`,
-            [userId]
-        );
-        const driver = driverRows[0];
-
-        if (!driver || driver.driver_status === "inactive" || driver.user_status !== "active") {
+        const driver = await getLinkedDriver(userId);
+        if (!driver || driver.driver_status === 'inactive') {
             await connection.rollback();
-            return res.status(403).json({
-                success: false,
-                message: "An active linked Driver Registry account is required."
-            });
+            return res.status(403).json({ success: false, message: 'An active linked Driver Registry account is required.' });
         }
-        if (!driver.assigned_ward_id) {
-            await connection.rollback();
-            return res.status(409).json({
-                success: false,
-                message: "Your Driver Registry record does not have an assigned Ward. Contact your Inspector."
-            });
-        }
-
-        const [assignmentRows] = await connection.execute(
-            `SELECT
-                ra.id AS assignment_id,
-                ra.assignment_code,
-                ra.route_id,
-                ra.vehicle_id,
-                ra.driver_id,
-                ra.assigned_by,
-                ra.status AS assignment_status,
-                ra.unassigned_at,
-                r.route_code,
-                r.route_name,
-                r.ward_id AS route_ward_id,
-                r.status AS route_status,
-                r.approval_status,
-                w.ward_number,
-                w.ward_name,
-                w.division_id,
-                w.status AS ward_status,
-                v.vehicle_number,
-                v.registration_number,
-                v.status AS vehicle_status,
-                d.full_name AS driver_name,
-                d.status AS registry_driver_status
-             FROM route_assignments ra
-             INNER JOIN routes r ON r.id = ra.route_id
-             INNER JOIN vehicles v ON v.id = ra.vehicle_id
-             INNER JOIN wards w ON w.id = r.ward_id
-             INNER JOIN drivers d ON d.id = ra.driver_id
-             WHERE ra.id = ?
-               AND ra.driver_id = ?
-               AND d.user_id = ?
-               AND ra.unassigned_at IS NULL
-             LIMIT 1 FOR UPDATE`,
-            [assignmentId, Number(driver.id), userId]
-        );
-        const assignment = assignmentRows[0];
-
+        const assignment = await loadOwnedAssignment(connection, assignmentId, Number(driver.id));
         if (!assignment) {
             await connection.rollback();
-            return res.status(404).json({
-                success: false,
-                message: "An active assignment belonging to this Driver was not found."
-            });
+            return res.status(404).json({ success: false, message: 'An active assignment belonging to this Driver was not found.' });
         }
-
-        if (Number(assignment.route_ward_id) !== Number(driver.assigned_ward_id) || assignment.ward_status !== "active") {
+        if (Number(assignment.ward_id) !== Number(driver.assigned_ward_id) || assignment.ward_status !== 'active') {
             await connection.rollback();
-            return res.status(409).json({
-                success: false,
-                message: "The selected route is not within your current active Ward assignment."
-            });
+            return res.status(409).json({ success: false, message: 'The selected route is not within your current active Ward assignment.' });
         }
-
-        if (! ["active", "delayed"].includes(String(assignment.assignment_status).toLowerCase()) ||
-            ! ["active", "delayed"].includes(String(assignment.route_status).toLowerCase())) {
+        if (!['active', 'delayed'].includes(String(assignment.assignment_status).toLowerCase()) ||
+            !['active', 'delayed'].includes(String(assignment.route_status).toLowerCase()) ||
+            assignment.approval_status === 'rejected') {
             await connection.rollback();
-            return res.status(409).json({
-                success: false,
-                message: "Start the route before reporting that the truck is full."
-            });
+            return res.status(409).json({ success: false, message: 'Start the route before reporting that the truck is full.' });
         }
-
-        if (assignment.approval_status === "rejected" ||
-            ["cancelled", "completed"].includes(String(assignment.route_status).toLowerCase())) {
+        if (['maintenance', 'inactive'].includes(String(assignment.vehicle_status).toLowerCase())) {
             await connection.rollback();
-            return res.status(409).json({
-                success: false,
-                message: "A completed, cancelled, or rejected route cannot report a truck-full event."
-            });
+            return res.status(409).json({ success: false, message: 'The assigned vehicle is not operational.' });
         }
 
-        if (["maintenance", "inactive"].includes(String(assignment.vehicle_status).toLowerCase())) {
-            await connection.rollback();
-            return res.status(409).json({
-                success: false,
-                message: "The assigned vehicle is not operational."
-            });
-        }
-
-        // Only an active Inspector whose current operational scope matches this
-        // Ward/Division may receive the report. Prefer the assigning Inspector.
-        const [inspectorRows] = await connection.execute(
-            `SELECT u.id AS inspector_user_id, p.full_name AS inspector_name
-             FROM users u
-             INNER JOIN user_profiles p ON p.user_id = u.id
-             INNER JOIN divisions AS division_record
-                ON division_record.id = p.division_id
-               AND division_record.status = 'active'
-             INNER JOIN wards iw
-                ON iw.id = p.ward_id
-               AND iw.division_id = p.division_id
-               AND iw.status = 'active'
-             WHERE u.role = 'sanitary_inspector'
-               AND u.status = 'active'
-               AND p.ward_id = ?
-               AND p.division_id = ?
-             ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, u.id ASC
-             LIMIT 1 FOR UPDATE`,
-            [Number(assignment.route_ward_id), Number(assignment.division_id), Number(assignment.assigned_by)]
-        );
-        const inspector = inspectorRows[0];
-
+        const inspector = await getActiveInspectorRecipient(connection, assignment);
         if (!inspector) {
             await connection.rollback();
             return res.status(409).json({
                 success: false,
-                message: "No active Inspector is assigned to this Ward. Contact the Assistant Commissioner."
+                message: 'No active Inspector is assigned to this Ward. Contact the Assistant Commissioner.'
             });
         }
-
-        // An unread truck-full notification means the Inspector has not yet
-        // acknowledged the report. This also prevents accidental double-clicks.
-        const [existingReports] = await connection.execute(
-            `SELECT id
-             FROM notifications
-             WHERE recipient_user_id = ?
-               AND related_route_id = ?
-               AND notification_type = 'truck_full_report'
-               AND is_read = FALSE
-             ORDER BY id DESC
-             LIMIT 1 FOR UPDATE`,
-            [Number(inspector.inspector_user_id), Number(assignment.route_id)]
-        );
-
-        if (existingReports.length) {
+        const blockingEvent = await hasOpenBlockingServiceEvent(connection, assignmentId);
+        if (blockingEvent) {
             await connection.rollback();
             return res.status(409).json({
                 success: false,
-                code: "TRUCK_FULL_REPORT_PENDING",
-                message: "A truck-full report for this route is already awaiting Inspector action."
+                code: 'VEHICLE_SERVICE_EVENT_PENDING',
+                message: 'A truck-full or vehicle-issue report for this assignment is already awaiting Inspector action.'
             });
         }
 
-        const vehicleDescription = assignment.registration_number
-            ? `${assignment.vehicle_number} (${assignment.registration_number})`
-            : assignment.vehicle_number;
-        const wardLabel = `Ward ${assignment.ward_number} — ${assignment.ward_name}`;
-        const routeLabel = `${assignment.route_code} — ${assignment.route_name}`;
-        const message =
-            `Driver ${assignment.driver_name} reports that vehicle ${vehicleDescription} is full in ${wardLabel} ` +
-            `while serving route ${routeLabel}. Assignment ID: ${assignmentId}. ` +
-            `Please review the remaining stops and reassign the uncovered route or stops to another available truck/driver if needed.`;
+        const vehicleDescription = assignment.vehicle_number || `vehicle ${assignment.vehicle_id}`;
+        const wardLabel = `Ward ${assignment.ward_number ?? assignment.ward_id}${assignment.ward_name ? ` — ${assignment.ward_name}` : ''}`;
+        const routeLabel = `${assignment.route_code || `Route ${assignment.route_id}`}${assignment.route_name ? ` — ${assignment.route_name}` : ''}`;
+        const message = `Driver ${driver.full_name} reports that vehicle ${vehicleDescription} is full in ${wardLabel} while serving ${routeLabel}. Assignment ID: ${assignmentId}. Please review the remaining stops and assign another available truck and driver to this route.`;
 
+        await connection.execute(
+            `UPDATE route_assignments SET status = 'delayed' WHERE id = ?`,
+            [assignmentId]
+        );
+        await connection.execute(
+            `UPDATE routes SET status = 'delayed' WHERE id = ? AND status NOT IN ('completed', 'cancelled')`,
+            [Number(assignment.route_id)]
+        );
+        await connection.execute(
+            `UPDATE vehicles SET status = 'delayed' WHERE id = ? AND status NOT IN ('maintenance', 'inactive')`,
+            [Number(assignment.vehicle_id)]
+        );
+        await connection.execute(
+            `INSERT INTO vehicle_service_events
+                (assignment_id, route_id, vehicle_id, driver_id, reported_by_user_id,
+                 inspector_user_id, event_type, details)
+             VALUES (?, ?, ?, ?, ?, ?, 'truck_full', ?)`,
+            [assignmentId, Number(assignment.route_id), Number(assignment.vehicle_id),
+             Number(driver.id), userId, Number(inspector.inspector_user_id),
+             'Driver reported that the truck reached full collection capacity.']
+        );
         const [insertResult] = await connection.execute(
             `INSERT INTO notifications
                 (recipient_user_id, title, message, notification_type, priority, related_route_id)
              VALUES (?, ?, ?, 'truck_full_report', 'high', ?)`,
-            [
-                Number(inspector.inspector_user_id),
-                `Truck full — ${wardLabel}`,
-                message,
-                Number(assignment.route_id)
-            ]
+            [Number(inspector.inspector_user_id), `Truck full — ${wardLabel}`, message, Number(assignment.route_id)]
         );
 
+        const citizenNotice = await notifyCitizensOfServiceEvent(connection, {
+            routeId: Number(assignment.route_id),
+            eventType: 'truck_full'
+        });
+        citizenNotificationsCreated = citizenNotice.created;
+        citizenPushQueue = citizenNotice.pushQueue;
+
         await connection.commit();
-        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+        void dispatchCitizenPushQueue(citizenPushQueue);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         return res.status(201).json({
             success: true,
-            message: `Truck-full report sent to Inspector ${inspector.inspector_name || "assigned to this Ward"}.`,
+            message: `Truck-full report sent to Inspector ${inspector.inspector_name || 'assigned to this Ward'}. Affected nearby Citizens were notified without an alternative-truck ETA.`,
             notificationId: Number(insertResult.insertId),
-            assignmentId: Number(assignment.assignment_id)
+            assignmentId: Number(assignment.assignment_id || assignmentId),
+            citizenNotificationsCreated
         });
     } catch (error) {
         try { await connection.rollback(); } catch {}
-        return sendDatabaseError(res, "Unable to send the truck-full report.", error);
+        return sendDatabaseError(res, 'Unable to send the truck-full report.', error);
+    } finally {
+        connection.release();
+    }
+}
+
+/**
+ * POST /api/driver/assignments/:assignmentId/vehicle-issue
+ * Reports a vehicle breakdown. The vehicle is placed in maintenance and the
+ * route is paused until the Inspector assigns another available vehicle.
+ */
+async function reportMyTruckIssue(req, res) {
+    const assignmentId = validPositiveId(req.params.assignmentId);
+    const issueType = String(req.body?.issueType || '').trim().toLowerCase();
+    const details = String(req.body?.details || '').trim().slice(0, 500);
+    if (!assignmentId) return res.status(400).json({ success: false, message: 'Invalid assignment ID.' });
+    if (!['damaged', 'engine_off'].includes(issueType)) {
+        return res.status(400).json({ success: false, code: 'VEHICLE_ISSUE_TYPE_INVALID', message: 'Choose vehicle damaged or engine stopped.' });
+    }
+    if (details.length < 5) {
+        return res.status(400).json({ success: false, code: 'VEHICLE_ISSUE_DETAILS_REQUIRED', message: 'Describe the vehicle issue in at least 5 characters.' });
+    }
+
+    const userId = Number(req.currentUser?.id);
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+        return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    const connection = await db.getConnection();
+    let citizenPushQueue = [];
+    let citizenNotificationsCreated = 0;
+    try {
+        await connection.beginTransaction();
+        const driver = await getLinkedDriver(userId);
+        if (!driver || driver.driver_status === 'inactive') {
+            await connection.rollback();
+            return res.status(403).json({ success: false, message: 'An active linked Driver Registry account is required.' });
+        }
+        const assignment = await loadOwnedAssignment(connection, assignmentId, Number(driver.id));
+        if (!assignment || !['active', 'delayed'].includes(String(assignment.assignment_status).toLowerCase()) ||
+            !['active', 'delayed'].includes(String(assignment.route_status).toLowerCase())) {
+            await connection.rollback();
+            return res.status(409).json({ success: false, message: 'Start the assigned route before reporting a vehicle breakdown.' });
+        }
+        if (Number(assignment.ward_id) !== Number(driver.assigned_ward_id) || assignment.ward_status !== 'active') {
+            await connection.rollback();
+            return res.status(409).json({ success: false, message: 'The selected route is not within your current active Ward assignment.' });
+        }
+        if (['maintenance', 'inactive'].includes(String(assignment.vehicle_status).toLowerCase())) {
+            await connection.rollback();
+            return res.status(409).json({ success: false, message: 'This vehicle is already marked as unavailable.' });
+        }
+        const blockingEvent = await hasOpenBlockingServiceEvent(connection, assignmentId);
+        if (blockingEvent) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: 'VEHICLE_SERVICE_EVENT_PENDING',
+                message: 'A truck-full or vehicle-issue report for this assignment is already awaiting Inspector action.'
+            });
+        }
+        const inspector = await getActiveInspectorRecipient(connection, assignment);
+        if (!inspector) {
+            await connection.rollback();
+            return res.status(409).json({ success: false, message: 'No active Inspector is assigned to this Ward. Contact the Assistant Commissioner.' });
+        }
+
+        const eventLabel = issueType === 'damaged' ? 'vehicle damaged' : 'engine stopped';
+        const notificationMessage = `Driver ${driver.full_name} reports that vehicle ${assignment.vehicle_number || assignment.vehicle_id} has a ${eventLabel} issue in Ward ${assignment.ward_number ?? assignment.ward_id}. Route ${assignment.route_code || assignment.route_id} is paused. Details: ${details}. Please assign another available truck and driver to the remaining route stops.`;
+
+        await connection.execute(
+            `UPDATE route_assignments SET status = 'delayed' WHERE id = ?`,
+            [assignmentId]
+        );
+        await connection.execute(
+            `UPDATE routes SET status = 'delayed' WHERE id = ? AND status NOT IN ('completed', 'cancelled')`,
+            [Number(assignment.route_id)]
+        );
+        await connection.execute(
+            `UPDATE vehicles SET status = 'maintenance' WHERE id = ? AND status <> 'inactive'`,
+            [Number(assignment.vehicle_id)]
+        );
+        await connection.execute(
+            `INSERT INTO vehicle_service_events
+                (assignment_id, route_id, vehicle_id, driver_id, reported_by_user_id,
+                 inspector_user_id, event_type, details)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [assignmentId, Number(assignment.route_id), Number(assignment.vehicle_id),
+             Number(driver.id), userId, Number(inspector.inspector_user_id),
+             issueType === 'damaged' ? 'vehicle_damaged' : 'engine_off', details]
+        );
+        const [insertResult] = await connection.execute(
+            `INSERT INTO notifications
+                (recipient_user_id, title, message, notification_type, priority, related_route_id)
+             VALUES (?, ?, ?, 'truck_issue_report', 'high', ?)`,
+            [Number(inspector.inspector_user_id), `Vehicle issue — ${assignment.vehicle_number || `vehicle ${assignment.vehicle_id}`}`,
+             notificationMessage, Number(assignment.route_id)]
+        );
+
+        const citizenNotice = await notifyCitizensOfServiceEvent(connection, {
+            routeId: Number(assignment.route_id),
+            eventType: issueType === 'damaged' ? 'vehicle_damaged' : 'engine_off',
+            issueDetails: details
+        });
+        citizenNotificationsCreated = citizenNotice.created;
+        citizenPushQueue = citizenNotice.pushQueue;
+
+        await connection.commit();
+        void dispatchCitizenPushQueue(citizenPushQueue);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        return res.status(201).json({
+            success: true,
+            message: `Vehicle issue reported to Inspector ${inspector.inspector_name || 'assigned to this Ward'}. The vehicle has been marked for maintenance and the route paused.`,
+            notificationId: Number(insertResult.insertId),
+            assignmentId,
+            citizenNotificationsCreated
+        });
+    } catch (error) {
+        try { await connection.rollback(); } catch {}
+        return sendDatabaseError(res, 'Unable to report the vehicle issue.', error);
     } finally {
         connection.release();
     }
@@ -1037,6 +1202,21 @@ async function completeMyAssignment(req, res) {
         if (["completed", "cancelled"].includes(assignment.route_status)) {
             await connection.rollback();
             return res.status(409).json({ success: false, message: "This route is already completed or cancelled." });
+        }
+        const [blockingEvents] = await connection.execute(
+            `SELECT id FROM vehicle_service_events
+             WHERE assignment_id = ? AND status = 'reported'
+               AND event_type IN ('truck_full', 'vehicle_damaged', 'engine_off')
+             LIMIT 1 FOR UPDATE`,
+            [assignmentId]
+        );
+        if (blockingEvents.length) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: "VEHICLE_SERVICE_EVENT_PENDING",
+                message: "This route cannot be completed while a truck-full or vehicle-issue report is awaiting Inspector action."
+            });
         }
         const [pendingRows] = await connection.execute(
             `SELECT COUNT(*) AS total_count,
@@ -1193,6 +1373,19 @@ async function updateMyLocation(req, res) {
             [latitude, longitude, accuracy, heading, speed, assignment.vehicle_id]
         );
 
+        // A reported delay is resolved when the assigned Driver resumes and
+        // the server receives a valid live GPS fix, not merely when the UI
+        // starts a tracking session. Breakdown/full events require reassignment.
+        await connection.execute(
+            `UPDATE vehicle_service_events
+             SET status = 'resolved', resolved_at = NOW()
+             WHERE route_id = ?
+               AND vehicle_id = ?
+               AND event_type = 'route_delay'
+               AND status = 'reported'`,
+            [Number(assignment.route_id), Number(assignment.vehicle_id)]
+        );
+
         let citizenNotificationsCreated = 0;
         const citizenPushQueue = [];
         if (announceStart) {
@@ -1308,6 +1501,7 @@ module.exports = {
     updateMyStop,
     reportMyAssignmentDelay,
     reportMyTruckFull,
+    reportMyTruckIssue,
     completeMyAssignment,
     updateMyLocation,
     getMyNotifications,

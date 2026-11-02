@@ -100,7 +100,15 @@
                             <button type="button" class="secondary-button compact-action" id="driverMapFitButton">Fit route</button>
                             <button type="button" class="secondary-button compact-action" id="driverMap3dButton" aria-pressed="false">3D view</button>
                             <button type="button" class="primary-button compact-action" id="driverMapStartButton" disabled>Start selected route</button>
-                            <button type="button" class="secondary-button compact-action truck-full-report-button" id="driverTruckFullButton" disabled title="Report that the selected active truck is full. The Inspector will receive a notification.">Report truck full</button>
+                            <button type="button" class="secondary-button compact-action truck-full-report-button" id="driverTruckFullButton" disabled title="Report that the selected active truck is full. The Inspector and affected nearby Citizens will be notified.">Report truck full</button>
+                            <label class="driver-issue-type-label" for="driverTruckIssueType">
+                                <span>Vehicle issue</span>
+                                <select id="driverTruckIssueType" aria-label="Vehicle issue type">
+                                    <option value="damaged">Truck damaged</option>
+                                    <option value="engine_off">Engine stopped</option>
+                                </select>
+                            </label>
+                            <button type="button" class="secondary-button compact-action truck-issue-report-button" id="driverTruckIssueButton" disabled title="Report a breakdown to your assigned Inspector.">Report vehicle issue</button>
                             <button type="button" class="secondary-button compact-action demo-simulation-button" id="driverMapDemoButton" aria-pressed="false" disabled title="Simulate the truck locally along this route. Demo coordinates are never sent to the Inspector.">▶ 3D demo simulation</button>
                             <button type="button" class="secondary-button compact-action" id="driverMapStopButton" hidden>Stop GPS sharing</button>
                         </div>

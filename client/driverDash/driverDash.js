@@ -13,7 +13,9 @@
     let driver = null;
     let csrfToken = "";
     const reportedTruckFullAssignmentIds = new Set();
+    const reportedTruckIssueAssignmentIds = new Set();
     let truckFullReportInFlight = false;
+    let truckIssueReportInFlight = false;
     let driverNotifications = [];
     let knownDriverNotificationIds = null;
     let driverNotificationPollTimer = null;
@@ -251,28 +253,36 @@
 
         if (["active", "delayed"].includes(assignment.status) &&
             ["pending", "in_progress"].includes(stop.status)) {
-            const actions = el("div", "driver-stop-actions");
-            const collectedButton = el("button", "secondary-button compact-action", "Mark collected");
-            collectedButton.type = "button";
-            collectedButton.addEventListener("click", () => runAction({
-                kind: "stop", stopId: stop.id, status: "collected"
-            }, collectedButton));
-            const skippedButton = el("button", "text-action", "Skip stop");
-            skippedButton.type = "button";
-            skippedButton.addEventListener("click", async () => {
-                const confirmed = await window.SwachhitraUI.confirm({
-                    title: `Skip collection stop ${Number(stop.order)}?`,
-                    message: "This stop will be recorded as skipped for operational review. Continue only if collection cannot be completed at this location.",
-                    confirmText: "Skip stop",
-                    cancelText: "Keep stop",
-                    danger: true
+            if (assignment.hasBlockingServiceEvent) {
+                row.appendChild(el(
+                    "span",
+                    "driver-notice warning driver-stop-paused",
+                    "Collection paused until the Inspector assigns an operational replacement vehicle."
+                ));
+            } else {
+                const actions = el("div", "driver-stop-actions");
+                const collectedButton = el("button", "secondary-button compact-action", "Mark collected");
+                collectedButton.type = "button";
+                collectedButton.addEventListener("click", () => runAction({
+                    kind: "stop", stopId: stop.id, status: "collected"
+                }, collectedButton));
+                const skippedButton = el("button", "text-action", "Skip stop");
+                skippedButton.type = "button";
+                skippedButton.addEventListener("click", async () => {
+                    const confirmed = await window.SwachhitraUI.confirm({
+                        title: `Skip collection stop ${Number(stop.order)}?`,
+                        message: "This stop will be recorded as skipped for operational review. Continue only if collection cannot be completed at this location.",
+                        confirmText: "Skip stop",
+                        cancelText: "Keep stop",
+                        danger: true
+                    });
+                    if (confirmed) {
+                        await runAction({ kind: "stop", stopId: stop.id, status: "skipped" }, skippedButton);
+                    }
                 });
-                if (confirmed) {
-                    await runAction({ kind: "stop", stopId: stop.id, status: "skipped" }, skippedButton);
-                }
-            });
-            actions.append(collectedButton, skippedButton);
-            row.appendChild(actions);
+                actions.append(collectedButton, skippedButton);
+                row.appendChild(actions);
+            }
         }
         return row;
     }
@@ -311,6 +321,15 @@
         });
         card.appendChild(metadata);
 
+        const serviceEventPending = Boolean(assignment.hasBlockingServiceEvent);
+        if (serviceEventPending) {
+            card.appendChild(el(
+                "div",
+                "driver-notice warning",
+                "Collection is paused because a truck-full or vehicle-issue report is awaiting Inspector action. Review the updated assignment after a replacement truck is assigned."
+            ));
+        }
+
         if (route.approvalStatus === "legacy_unreviewed" || route.approvalStatus === "pending") {
             const warning = el("div", "driver-notice warning", "This route has not been marked approved in the current records. Follow your supervisor's instructions before starting collection.");
             card.appendChild(warning);
@@ -331,6 +350,10 @@
         if (["assigned", "delayed"].includes(assignment.status)) {
             const startButton = el("button", "primary-button compact-action", "Start route");
             startButton.type = "button";
+            startButton.disabled = serviceEventPending;
+            startButton.title = serviceEventPending
+                ? "The route is paused until the Inspector assigns a replacement vehicle."
+                : "Start this assigned route.";
             startButton.addEventListener("click", () => runAction({
                 kind: "start", assignmentId: assignment.id
             }, startButton));
@@ -339,11 +362,19 @@
         if (["assigned", "active", "delayed"].includes(assignment.status)) {
             const delayButton = el("button", "secondary-button compact-action", "Report delay");
             delayButton.type = "button";
+            delayButton.disabled = serviceEventPending;
+            delayButton.title = serviceEventPending
+                ? "A vehicle service report is already awaiting Inspector action."
+                : "Report an operational delay to the Inspector.";
             delayButton.addEventListener("click", () => runAction({
                 kind: "delay", assignmentId: assignment.id
             }, delayButton));
             const completeButton = el("button", "secondary-button compact-action", "Complete route");
             completeButton.type = "button";
+            completeButton.disabled = serviceEventPending;
+            completeButton.title = serviceEventPending
+                ? "The route cannot be completed until the Inspector handles the vehicle report."
+                : "Complete the route after all collection stops have been processed.";
             completeButton.addEventListener("click", () => runAction({
                 kind: "complete", assignmentId: assignment.id
             }, completeButton));
@@ -837,12 +868,23 @@
         const threeDButton = byId("driverMap3dButton");
         const demoButton = byId("driverMapDemoButton");
         const truckFullButton = byId("driverTruckFullButton");
+        const truckIssueButton = byId("driverTruckIssueButton");
+        const truckIssueType = byId("driverTruckIssueType");
         const hasPath = Boolean(selectedRouteNavigable && selectedRouteGeometry?.coordinates?.length >= 2);
         const status = String(assignment?.status || "").toLowerCase();
-        const assignmentSupportsNavigation = Boolean(assignment && hasPath && mapReady && ["assigned", "delayed", "active"].includes(status));
+        const serviceEventPending = Boolean(assignment?.hasBlockingServiceEvent);
+        const assignmentSupportsNavigation = Boolean(assignment && hasPath && mapReady &&
+            ["assigned", "delayed", "active"].includes(status) && !serviceEventPending);
         if (startButton) {
             startButton.disabled = !assignmentSupportsNavigation || navigationRunning || !mapReady;
-            startButton.textContent = navigationRunning ? "GPS sharing active…" : status === "active" ? "Resume GPS sharing" : status === "assigned" || status === "delayed" ? "Start selected route" : "Route unavailable";
+            startButton.textContent = serviceEventPending
+                ? "Inspector action pending"
+                : navigationRunning ? "GPS sharing active…"
+                    : status === "active" ? "Resume GPS sharing"
+                        : status === "assigned" || status === "delayed" ? "Start selected route" : "Route unavailable";
+            startButton.title = serviceEventPending
+                ? "This assignment is paused until the Inspector assigns the remaining route to an operational vehicle."
+                : "Start or resume live GPS sharing for this assigned route.";
         }
         if (demoButton) {
             const demoIsThisRoute = demoSimulationRunning && demoSimulationAssignmentId === String(assignment?.id || "");
@@ -860,15 +902,33 @@
                 ["active", "delayed"].includes(status) &&
                 ["active", "delayed"].includes(String(assignment.route?.status || "").toLowerCase())
             );
+            const serverPending = Boolean(assignment?.hasBlockingServiceEvent);
             const alreadyReported = assignment && reportedTruckFullAssignmentIds.has(String(assignment.id));
-            truckFullButton.disabled = !reportable || alreadyReported || truckFullReportInFlight;
-            truckFullButton.textContent = alreadyReported ? "Full report sent" : "Report truck full";
-            truckFullButton.title = alreadyReported
-                ? "A truck-full report was sent for this assignment."
+            truckFullButton.disabled = !reportable || alreadyReported || serverPending || truckFullReportInFlight || truckIssueReportInFlight;
+            truckFullButton.textContent = alreadyReported ? "Full report sent" : serverPending ? "Inspector action pending" : "Report truck full";
+            truckFullButton.title = alreadyReported || serverPending
+                ? "A truck-full or vehicle-issue report is awaiting Inspector action."
                 : reportable
-                    ? "Notify your assigned Inspector that this truck is full."
+                    ? "Notify your assigned Inspector and affected nearby Citizens that this truck is full."
                     : "Start the selected route before reporting that the truck is full.";
         }
+        if (truckIssueButton) {
+            const reportable = Boolean(
+                assignment &&
+                ["active", "delayed"].includes(status) &&
+                ["active", "delayed"].includes(String(assignment.route?.status || "").toLowerCase())
+            );
+            const serverPending = Boolean(assignment?.hasBlockingServiceEvent);
+            const alreadyReported = assignment && reportedTruckIssueAssignmentIds.has(String(assignment.id));
+            truckIssueButton.disabled = !reportable || alreadyReported || serverPending || truckIssueReportInFlight || truckFullReportInFlight;
+            truckIssueButton.textContent = alreadyReported ? "Issue report sent" : serverPending ? "Inspector action pending" : "Report vehicle issue";
+            truckIssueButton.title = alreadyReported || serverPending
+                ? "A truck-full or vehicle-issue report is awaiting Inspector action."
+                : reportable
+                    ? "Report vehicle damage or engine failure to your assigned Inspector."
+                    : "Start the selected route before reporting a vehicle issue.";
+        }
+        if (truckIssueType) truckIssueType.disabled = !assignment || truckIssueReportInFlight || Boolean(assignment?.hasBlockingServiceEvent);
         if (fitButton) fitButton.disabled = !selectedRouteGeometry?.coordinates?.length || !mapReady;
         if (threeDButton) {
             threeDButton.disabled = !mapReady;
@@ -1426,6 +1486,82 @@
         }
     }
 
+    async function handleTruckIssueReport() {
+        const assignment = selectedAssignment();
+        const assignmentId = String(assignment?.id || "");
+        const assignmentStatus = String(assignment?.status || "").toLowerCase();
+        const routeStatus = String(assignment?.route?.status || "").toLowerCase();
+        const issueType = String(byId("driverTruckIssueType")?.value || "").trim().toLowerCase();
+
+        if (!assignment || !["active", "delayed"].includes(assignmentStatus) ||
+            !["active", "delayed"].includes(routeStatus)) {
+            setMapNotice("Start the selected route before reporting a vehicle breakdown.", "warning");
+            return;
+        }
+        if (assignment.hasBlockingServiceEvent || reportedTruckIssueAssignmentIds.has(assignmentId) ||
+            reportedTruckFullAssignmentIds.has(assignmentId)) {
+            setMapNotice("A truck-full or vehicle-issue report is already awaiting Inspector action.", "warning");
+            return;
+        }
+        if (!["damaged", "engine_off"].includes(issueType)) {
+            setMapNotice("Choose a valid vehicle issue type.", "warning");
+            return;
+        }
+
+        const issueLabel = issueType === "damaged" ? "vehicle damaged" : "engine stopped";
+        const details = await window.SwachhitraUI.prompt({
+            title: "Report vehicle issue",
+            message: `Describe the ${issueLabel} issue. The Inspector will be notified, the vehicle will be marked for maintenance, and collection on this route will pause until reassignment.`,
+            label: "Issue details",
+            multiline: true,
+            rows: 3,
+            maxLength: 500,
+            required: true,
+            confirmText: "Continue"
+        });
+        if (details === null) return;
+        if (details.trim().length < 5) {
+            showNotice("Describe the issue in at least 5 characters.", "error");
+            return;
+        }
+
+        const vehicleName = assignment.vehicle?.number || "the assigned vehicle";
+        const routeName = assignment.route?.code || assignment.code || "the selected route";
+        const confirmed = await window.SwachhitraUI.confirm({
+            title: "Send vehicle breakdown report?",
+            message: `Report ${vehicleName} as ${issueLabel} on ${routeName}? The route will be paused, the vehicle marked for maintenance, and affected nearby Citizens will receive a service update. No replacement-truck ETA is sent until the Inspector assigns another truck.`,
+            confirmText: "Send issue report",
+            cancelText: "Not yet",
+            danger: true
+        });
+        if (!confirmed) return;
+
+        truckIssueReportInFlight = true;
+        updateNavigationControls();
+        const button = byId("driverTruckIssueButton");
+        if (button) button.disabled = true;
+        try {
+            const result = await mutateJSON(
+                `/api/driver/assignments/${encodeURIComponent(assignmentId)}/vehicle-issue`,
+                { issueType, details: details.trim() }
+            );
+            reportedTruckIssueAssignmentIds.add(assignmentId);
+            const successMessage = result.message || "Vehicle issue report sent to your assigned Inspector.";
+            stopNavigationPreview(true);
+            setMapStatus("Vehicle issue reported");
+            showNotice(successMessage, "success");
+            setMapNotice(successMessage, "success");
+            await loadDashboard();
+        } catch (error) {
+            const message = error?.message || "Unable to report the vehicle issue.";
+            showNotice(message, "error");
+            setMapNotice(message, "error");
+        } finally {
+            truckIssueReportInFlight = false;
+            updateNavigationControls();
+        }
+    }
+
     function handleThreeDToggle() {
         if (!driverMap || !mapReady) return;
         is3DView = !is3DView;
@@ -1444,6 +1580,7 @@
         byId("driverMap3dButton")?.addEventListener("click", handleThreeDToggle);
         byId("driverMapStartButton")?.addEventListener("click", handleNavigationStartButton);
         byId("driverTruckFullButton")?.addEventListener("click", handleTruckFullReport);
+        byId("driverTruckIssueButton")?.addEventListener("click", handleTruckIssueReport);
         byId("driverMapDemoButton")?.addEventListener("click", handleDemoSimulationButton);
         byId("driverMapStopButton")?.addEventListener("click", () => {
             stopNavigationPreview(true);
@@ -1592,6 +1729,15 @@
             ]);
             driver = driverResult.driver;
             assignments = Array.isArray(assignmentsResult.assignments) ? assignmentsResult.assignments : [];
+            assignments.forEach(item => {
+                if (item?.hasBlockingServiceEvent) {
+                    const id = String(item.id);
+                    if (id) {
+                        reportedTruckFullAssignmentIds.add(id);
+                        reportedTruckIssueAssignmentIds.add(id);
+                    }
+                }
+            });
             renderDriver();
             renderSummary();
             renderVehicle();

@@ -416,6 +416,21 @@ const activeRoutesList =
             .replace(/'/g, "&#039;");
     }
 
+    function isValidMapCoordinatePair(latitude, longitude) {
+        if (
+            latitude === null || latitude === undefined || latitude === "" ||
+            longitude === null || longitude === undefined || longitude === ""
+        ) {
+            return false;
+        }
+
+        const lat = Number(latitude);
+        const lng = Number(longitude);
+
+        return Number.isFinite(lat) && lat >= -90 && lat <= 90 &&
+            Number.isFinite(lng) && lng >= -180 && lng <= 180;
+    }
+
     function showToast(message) {
         if (!toast || !toastMessage) {
             return;
@@ -1119,6 +1134,8 @@ function normalizeCollection(raw) {
                 raw?.locationCoordinates?.latitude ?? null,
             longitude:
                 raw?.locationCoordinates?.longitude ?? null,
+            locationSource:
+                raw?.locationSource || null,
             wardNumber:
                 raw?.ward?.number ?? null,
             assignedVehicle: vehicle?.number ||
@@ -1715,7 +1732,7 @@ async function loadDashboardData() {
 
             if (pill) {
                 pill.textContent =
-                    "Live Database";
+                    "Live";
             }
 
             if (description) {
@@ -1727,7 +1744,7 @@ async function loadDashboardData() {
 
             if (footer) {
                 footer.textContent =
-                    "Route data from MySQL";
+                    "Current route status";
             }
         }
 
@@ -1781,7 +1798,7 @@ async function loadDashboardData() {
 
             if (footer) {
                 footer.textContent =
-                    "Fleet data from MySQL";
+                    "Fleet deployment status";
             }
         }
 
@@ -1825,7 +1842,7 @@ async function loadDashboardData() {
 
             if (footer) {
                 footer.textContent =
-                    "Complaint data from MySQL";
+                    "Complaint status summary";
             }
         }
 
@@ -2055,7 +2072,7 @@ async function loadDashboardData() {
             cards[0].querySelector(
                 "p"
             ).textContent =
-                "Today's collection records from MySQL";
+                "Waste recorded from today's collection activity";
         }
 
         if (cards[1]) {
@@ -3619,6 +3636,20 @@ closeNotificationDrawer?.addEventListener(
         }
     }
 
+    function getComplaintMarkerColor(status) {
+        switch (status) {
+            case "in_progress":
+                return "#d58a13";
+            case "resolved":
+                return "#2f8a4b";
+            case "cancelled":
+                return "#718096";
+            case "open":
+            default:
+                return "#c83d3d";
+        }
+    }
+
     function renderComplaintMarkers() {
         clearComplaintLayers();
 
@@ -3627,36 +3658,57 @@ closeNotificationDrawer?.addEventListener(
         }
 
         reports
-            .filter(complaint =>
-                Number.isFinite(Number(complaint.latitude)) &&
-                Number.isFinite(Number(complaint.longitude))
-            )
+            .filter(complaint => isValidMapCoordinatePair(
+                complaint.latitude,
+                complaint.longitude
+            ))
             .forEach(complaint => {
                 const latitude = Number(complaint.latitude);
                 const longitude = Number(complaint.longitude);
+                const position = [latitude, longitude];
+                const markerColor = getComplaintMarkerColor(complaint.rawStatus);
+                const locationSourceLabel =
+                    complaint.locationSource === "citizen_profile"
+                        ? "Citizen's saved residential location"
+                        : complaint.locationSource === "complaint_location"
+                            ? "Reported issue coordinates"
+                            : "Recorded complaint coordinates";
 
-                const marker = L.circleMarker(
-                    [latitude, longitude],
-                    {
-                        radius: 7,
-                        color: "#c95743",
-                        fillColor: "#c95743",
-                        fillOpacity: 0.92,
-                        weight: 2
-                    }
-                )
+                // The soft outer ring makes the reported Citizen location
+                // visible without obscuring the map or nearby route markers.
+                const halo = L.circleMarker(position, {
+                    radius: 15,
+                    color: markerColor,
+                    opacity: 0.28,
+                    weight: 1,
+                    fillColor: markerColor,
+                    fillOpacity: 0.10,
+                    interactive: false
+                }).addTo(overviewMap);
+
+                const marker = L.circleMarker(position, {
+                    radius: 8,
+                    color: "#ffffff",
+                    fillColor: markerColor,
+                    fillOpacity: 1,
+                    weight: 2.5,
+                    opacity: 1,
+                    title: `${complaint.id || "Complaint"} location`
+                })
                     .addTo(overviewMap)
                     .bindPopup(`
                         <div class="truck-popup">
                             <strong>${escapeHTML(complaint.id || "Complaint")}</strong>
                             <span>${escapeHTML(complaint.type || "Citizen Report")}</span>
-                            <span>${escapeHTML(complaint.location || "Unknown location")}</span>
+                            <span>${escapeHTML(complaint.location || "Saved Citizen location")}</span>
                             <span>Ward: ${escapeHTML(complaint.wardNumber ?? "—")}</span>
                             <span>Status: ${escapeHTML(complaint.status || "Open")}</span>
+                            <span>Map point: ${escapeHTML(locationSourceLabel)}</span>
+                            <span>${latitude.toFixed(7)}, ${longitude.toFixed(7)}</span>
                         </div>
                     `);
 
-                complaintLayers.push(marker);
+                complaintLayers.push(halo, marker);
             });
     }
 
@@ -3869,6 +3921,18 @@ closeNotificationDrawer?.addEventListener(
 
             routes.forEach(route => {
                 points.push(...getRouteOperationalPoints(route));
+            });
+
+            reports.forEach(complaint => {
+                if (isValidMapCoordinatePair(
+                    complaint.latitude,
+                    complaint.longitude
+                )) {
+                    points.push([
+                        Number(complaint.latitude),
+                        Number(complaint.longitude)
+                    ]);
+                }
             });
 
             if (points.length) {
@@ -7584,7 +7648,7 @@ editRouteForm?.addEventListener(
 
     if (systemStatusText) {
         systemStatusText.textContent =
-            "Loading database data...";
+            "Loading operational data...";
     }
 
     (async () => {

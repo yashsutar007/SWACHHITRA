@@ -801,6 +801,7 @@ const REQUIRED_RUNTIME_TABLES = [
     "vehicles",
     "inspector_operational_areas",
     "complaints",
+    "vehicle_service_events",
     "citizen_account_security",
     "citizen_account_tokens",
     "sessions"

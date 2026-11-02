@@ -1,4 +1,11 @@
 const db = require("../config/db");
+const {
+    notifyCitizensOfReplacementTruck,
+    dispatchCitizenPushQueue
+} = require("../services/vehicleServiceEvents");
+const {
+    resolveComplaintMapLocation
+} = require("../utils/complaintMapLocation");
 
 
 const ADMIN_ROLES = [
@@ -2106,10 +2113,9 @@ async function createRoute(
  * crew. Notifications are written on the same transaction as the assignment
  * update, so a failed reassignment cannot produce a false alert.
  *
- * If this Inspector has a recent truck-full report for the same Ward, the
- * Driver notice explains that the assignment change supports remaining
- * collection after that report. Otherwise it uses a neutral assignment-change
- * message.
+ * If this route has a recent vehicle service event, the Driver notice explains
+ * that the assignment change supports remaining collection after the reported
+ * full, breakdown, or delay event. Otherwise it uses a neutral message.
  */
 async function notifyDriversOfRouteAssignmentChange({
     connection,
@@ -2149,24 +2155,28 @@ async function notifyDriversOfRouteAssignmentChange({
         : (route.ward_name || `Ward ${route.ward_id}`);
 
     let truckFullContext = "";
-    const [truckFullRows] = await connection.execute(
-        `SELECT full_route.route_code, full_route.route_name
-         FROM notifications n
-         INNER JOIN routes full_route
-            ON full_route.id = n.related_route_id
-         WHERE n.recipient_user_id = ?
-           AND n.notification_type = 'truck_full_report'
-           AND full_route.ward_id = ?
-           AND n.created_at >= DATE_SUB(NOW(), INTERVAL 6 HOUR)
-         ORDER BY n.created_at DESC, n.id DESC
-         LIMIT 1`,
-        [Number(inspectorUserId), Number(route.ward_id)]
+    const [serviceEventRows] = await connection.execute(
+        `SELECT event_type
+         FROM vehicle_service_events
+         WHERE inspector_user_id = ?
+           AND route_id = ?
+           AND created_at >= DATE_SUB(NOW(), INTERVAL 6 HOUR)
+         ORDER BY created_at DESC, id DESC
+         LIMIT 5`,
+        [Number(inspectorUserId), Number(routeId)]
     );
 
-    if (truckFullRows.length) {
-        const reportRoute = truckFullRows[0];
-        const reportRouteLabel = `${reportRoute.route_code || "reported route"}${reportRoute.route_name ? ` — ${reportRoute.route_name}` : ""}`;
-        truckFullContext = ` This update supports remaining collection after a truck-full report on ${reportRouteLabel} in ${wardLabel}.`;
+    if (serviceEventRows.length) {
+        const eventLabels = [...new Set(serviceEventRows.map(row => {
+            switch (String(row.event_type || "").toLowerCase()) {
+                case "truck_full": return "truck-full";
+                case "vehicle_damaged": return "vehicle damage";
+                case "engine_off": return "engine failure";
+                case "route_delay": return "route delay";
+                default: return "vehicle service";
+            }
+        }))];
+        truckFullContext = ` This update supports remaining collection after a reported ${eventLabels.join(", ")} event on ${routeLabel} in ${wardLabel}.`;
     }
 
     let nextVehicleLabel = "the assigned vehicle";
@@ -2245,7 +2255,7 @@ async function notifyDriversOfRouteAssignmentChange({
 /**
  * Notify the Driver currently assigned to a route when its route details or
  * collection-stop plan changes, even when the crew/vehicle assignment itself
- * stays the same. A recent truck-full report in the same Ward adds context.
+ * stays the same. A recent service event on the same route adds context.
  * Call this inside the same transaction as the route/stop change.
  * Duplicate route-plan notices are coalesced for two minutes while an
  * Inspector is saving several stops in sequence.
@@ -2293,27 +2303,32 @@ async function notifyAssignedDriverOfRoutePlanChange({
         : (route.ward_name || `Ward ${route.ward_id}`);
 
     let truckFullContext = "";
-    const [truckFullRows] = await connection.execute(
-        `SELECT full_route.route_code, full_route.route_name
-         FROM notifications n
-         INNER JOIN routes full_route ON full_route.id = n.related_route_id
-         WHERE n.recipient_user_id = ?
-           AND n.notification_type = 'truck_full_report'
-           AND full_route.ward_id = ?
-           AND n.created_at >= DATE_SUB(NOW(), INTERVAL 6 HOUR)
-         ORDER BY n.created_at DESC, n.id DESC
-         LIMIT 1`,
-        [Number(inspectorUserId), Number(route.ward_id)]
+    const [serviceEventRows] = await connection.execute(
+        `SELECT event_type
+         FROM vehicle_service_events
+         WHERE inspector_user_id = ?
+           AND route_id = ?
+           AND created_at >= DATE_SUB(NOW(), INTERVAL 6 HOUR)
+         ORDER BY created_at DESC, id DESC
+         LIMIT 5`,
+        [Number(inspectorUserId), Number(routeId)]
     );
 
-    if (truckFullRows.length) {
-        const fullRoute = truckFullRows[0];
-        const fullRouteLabel = `${fullRoute.route_code || "a route"}${fullRoute.route_name ? ` — ${fullRoute.route_name}` : ""}`;
-        truckFullContext = ` This change supports remaining collection after a truck-full report on ${fullRouteLabel} in ${wardLabel}.`;
+    if (serviceEventRows.length) {
+        const eventLabels = [...new Set(serviceEventRows.map(row => {
+            switch (String(row.event_type || "").toLowerCase()) {
+                case "truck_full": return "truck-full";
+                case "vehicle_damaged": return "vehicle damage";
+                case "engine_off": return "engine failure";
+                case "route_delay": return "route delay";
+                default: return "vehicle service";
+            }
+        }))];
+        truckFullContext = ` This change supports remaining collection after a reported vehicle service event (${eventLabels.join(", ")}) on ${routeLabel} in ${wardLabel}.`;
     }
 
     const title = truckFullContext
-        ? `Route updated after truck-full report — ${route.route_code || `Route ${route.id}`}`
+        ? `Route updated after service report — ${route.route_code || `Route ${route.id}`}`
         : `Route plan updated — ${route.route_code || `Route ${route.id}`}`;
 
     // Saving multiple stops in sequence should create one actionable alert,
@@ -2343,6 +2358,79 @@ async function notifyAssignedDriverOfRoutePlanChange({
 }
 
 
+async function getReportedVehicleServiceEvents(connection, assignmentId) {
+    if (!assignmentId) return [];
+    const [rows] = await connection.execute(
+        `SELECT id, event_type
+         FROM vehicle_service_events
+         WHERE assignment_id = ?
+           AND status = 'reported'
+           AND event_type IN ('truck_full', 'vehicle_damaged', 'engine_off', 'route_delay')
+         ORDER BY created_at ASC, id ASC
+         FOR UPDATE`,
+        [Number(assignmentId)]
+    );
+    return rows;
+}
+
+async function notifyCitizensAfterReplacementAssignment(connection, {
+    routeId,
+    previousAssignment,
+    replacementVehicleId,
+    pendingVehicleEvents
+}) {
+    if (!previousAssignment || !replacementVehicleId || !pendingVehicleEvents?.length ||
+        Number(replacementVehicleId) === Number(previousAssignment.vehicle_id)) {
+        return { created: 0, pushQueue: [] };
+    }
+
+    const replacementAssignment = await getCurrentRouteAssignment(
+        connection,
+        Number(routeId),
+        { forUpdate: true }
+    );
+    if (!replacementAssignment || Number(replacementAssignment.vehicle_id) !== Number(replacementVehicleId)) {
+        throw new Error("The replacement route assignment could not be verified.");
+    }
+
+    const [vehicleRows] = await connection.execute(
+        `SELECT vehicle_number, registration_number,
+                current_latitude, current_longitude, last_location_at
+         FROM vehicles
+         WHERE id = ?
+         LIMIT 1
+         FOR UPDATE`,
+        [Number(replacementVehicleId)]
+    );
+    const replacementVehicle = vehicleRows[0];
+    if (!replacementVehicle) {
+        throw new Error("The replacement vehicle could not be loaded.");
+    }
+
+    const eventIds = pendingVehicleEvents
+        .map(row => Number(row.id))
+        .filter(id => Number.isSafeInteger(id) && id > 0);
+    if (!eventIds.length) return { created: 0, pushQueue: [] };
+
+    await connection.execute(
+        `UPDATE vehicle_service_events
+         SET status = 'reassigned',
+             replacement_assignment_id = ?,
+             reassigned_at = NOW()
+         WHERE assignment_id = ?
+           AND status = 'reported'
+           AND id IN (${eventIds.map(() => '?').join(',')})`,
+        [Number(replacementAssignment.id), Number(previousAssignment.id), ...eventIds]
+    );
+
+    return notifyCitizensOfReplacementTruck(connection, {
+        routeId: Number(routeId),
+        eventRows: pendingVehicleEvents,
+        replacementVehicle
+    });
+}
+
+
 async function updateRoute(
     req,
     res
@@ -2357,6 +2445,8 @@ async function updateRoute(
     }
 
     let connection;
+    let citizenPushQueue = [];
+    let citizenRecoveryNotificationsCreated = 0;
 
     try {
         const scope = await getScopeContext(req);
@@ -2610,6 +2700,29 @@ async function updateRoute(
                 desiredDriverId !== currentDriverId;
         }
 
+        const pendingVehicleEvents = await getReportedVehicleServiceEvents(
+            connection,
+            currentAssignment?.id
+        );
+        const hasBlockingVehicleEvent = pendingVehicleEvents.some(row =>
+            ["truck_full", "vehicle_damaged", "engine_off"].includes(String(row.event_type).toLowerCase())
+        );
+        const differentReplacementVehicleRequested = Boolean(
+            currentAssignment && assignmentChangeRequested && desiredVehicleId &&
+            Number(desiredVehicleId) !== Number(currentVehicleId)
+        );
+
+        if (hasBlockingVehicleEvent && currentAssignment &&
+            ((assignmentChangeRequested && !differentReplacementVehicleRequested) ||
+             (!assignmentChangeRequested && requestedStatus !== "delayed"))) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: "REPLACEMENT_VEHICLE_REQUIRED",
+                message: "This route has a pending truck-full or vehicle-breakdown report. Keep the route paused or assign a different available vehicle and driver to the remaining stops."
+            });
+        }
+
         if (
             (nextZoneId !== Number(existing.zone_id) ||
                 nextWardId !== Number(existing.ward_id)) &&
@@ -2805,6 +2918,17 @@ async function updateRoute(
                     nextVehicleId: desiredVehicleId
                 });
             }
+
+            if (pendingVehicleEvents.length && differentReplacementVehicleRequested) {
+                const recoveryNotice = await notifyCitizensAfterReplacementAssignment(connection, {
+                    routeId,
+                    previousAssignment: currentAssignment,
+                    replacementVehicleId: desiredVehicleId,
+                    pendingVehicleEvents
+                });
+                citizenRecoveryNotificationsCreated = recoveryNotice.created;
+                citizenPushQueue = recoveryNotice.pushQueue;
+            }
         }
 
         if (updates.length && !assignmentChangeRequested && currentAssignment) {
@@ -2825,13 +2949,17 @@ async function updateRoute(
         }
 
         await connection.commit();
+        void dispatchCitizenPushQueue(citizenPushQueue);
 
         const route = await getRouteRecord(routeId, scope);
 
         return res.json({
             success: true,
-            message: "Route updated successfully.",
-            route
+            message: citizenRecoveryNotificationsCreated > 0
+                ? "Route updated. Nearby Citizens were notified about the replacement truck."
+                : "Route updated successfully.",
+            route,
+            citizenRecoveryNotificationsCreated
         });
 
     } catch (error) {
@@ -5507,7 +5635,14 @@ async function releaseVehicleIfUnused(
             UPDATE vehicles
             SET status = 'available'
             WHERE id = ?
-              AND status <> 'inactive'
+              AND status NOT IN ('inactive', 'maintenance')
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM vehicle_service_events vse
+                  WHERE vse.vehicle_id = vehicles.id
+                    AND vse.status IN ('reported', 'reassigned')
+                    AND vse.event_type IN ('truck_full', 'vehicle_damaged', 'engine_off')
+              )
             `,
             [vehicleId]
         );
@@ -5570,6 +5705,11 @@ async function ensureVehicleAvailableForAssignment(
             "Selected vehicle is unavailable."
         );
     }
+    if (vehicle.status === "maintenance") {
+        throw createConflictError(
+            "Selected vehicle is in maintenance and cannot be assigned."
+        );
+    }
 
     if (
         Number(vehicle.id) === Number(currentVehicleId)
@@ -5581,12 +5721,6 @@ async function ensureVehicleAvailableForAssignment(
         if (vehicleStatusIsAssignmentControlled(vehicle.status)) {
             throw createConflictError(
                 "Selected vehicle is already under an active route assignment."
-            );
-        }
-
-        if (vehicle.status === "maintenance") {
-            throw createConflictError(
-                "Selected vehicle is in maintenance and cannot be assigned."
             );
         }
 
@@ -5868,6 +6002,7 @@ async function applyRouteAssignmentChange({
             UPDATE vehicles
             SET status = ?
             WHERE id = ?
+              AND status NOT IN ('maintenance', 'inactive')
             `,
             [vehicleStatus, currentVehicleId]
         );
@@ -6039,6 +6174,8 @@ async function updateRouteAssignment(
             : positiveInteger(req.body.driver_id);
 
     let connection;
+    let citizenPushQueue = [];
+    let citizenRecoveryNotificationsCreated = 0;
 
     try {
         if (
@@ -6102,6 +6239,24 @@ async function updateRouteAssignment(
             previousDriverId !== (driverId ? Number(driverId) : null) ||
             previousVehicleId !== (vehicleId ? Number(vehicleId) : null);
 
+        const pendingVehicleEvents = await getReportedVehicleServiceEvents(
+            connection,
+            currentAssignment?.id
+        );
+
+        const hasBreakdownOrFullEvent = pendingVehicleEvents.some(row =>
+            ['truck_full', 'vehicle_damaged', 'engine_off'].includes(String(row.event_type))
+        );
+        if (hasBreakdownOrFullEvent && vehicleId &&
+            Number(vehicleId) === Number(previousVehicleId)) {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                code: "REPLACEMENT_VEHICLE_REQUIRED",
+                message: "This route has a pending truck-full or vehicle-breakdown report. Select a different available vehicle before assigning the remaining stops."
+            });
+        }
+
         await applyRouteAssignmentChange({
             req,
             connection,
@@ -6125,15 +6280,32 @@ async function updateRouteAssignment(
             });
         }
 
+        // Citizen recovery messages are created only when the Inspector has
+        // assigned a different vehicle to the same route with remaining stops.
+        // The event transition and notifications share this transaction.
+        if (pendingVehicleEvents.length && currentAssignment && vehicleId &&
+            Number(vehicleId) !== Number(previousVehicleId)) {
+            const recoveryNotice = await notifyCitizensAfterReplacementAssignment(connection, {
+                routeId,
+                previousAssignment: currentAssignment,
+                replacementVehicleId: vehicleId,
+                pendingVehicleEvents
+            });
+            citizenRecoveryNotificationsCreated = recoveryNotice.created;
+            citizenPushQueue = recoveryNotice.pushQueue;
+        }
+
         await connection.commit();
+        void dispatchCitizenPushQueue(citizenPushQueue);
 
-        const updatedRoute =
-            await getRouteRecord(routeId, scope);
-
+        const updatedRoute = await getRouteRecord(routeId, scope);
         return res.json({
             success: true,
-            message: "Route assignment updated successfully.",
-            route: updatedRoute
+            message: citizenRecoveryNotificationsCreated > 0
+                ? "Route assignment updated. Nearby Citizens were notified about the replacement truck."
+                : "Route assignment updated successfully.",
+            route: updatedRoute,
+            citizenRecoveryNotificationsCreated
         });
 
     } catch (error) {
@@ -6646,213 +6818,159 @@ async function getComplaints(
     res
 ) {
     try {
-        const scope =
-            await getScopeContext(req);
-
+        const scope = await getScopeContext(req);
 
         const params = [];
         let scopeSql = "";
 
-
-        if (
-            scope.scopeType ===
-            "zone"
-        ) {
-            scopeSql =
-                "AND w.zone_id = ?";
-
-            params.push(
-                scope.zoneId
-            );
-        } else if (
-            scope.scopeType ===
-            "ward"
-        ) {
-            scopeSql =
-                "AND c.ward_id = ?";
-
-            params.push(
-                scope.wardId
-            );
+        // Assistant Commissioner: only complaints in the assigned Division.
+        if (scope.scopeType === "division") {
+            scopeSql = "AND w.division_id = ?";
+            params.push(scope.divisionId);
+        } else if (scope.scopeType === "zone") {
+            // Retain Zone filtering for any explicitly zone-scoped context.
+            scopeSql = "AND w.zone_id = ?";
+            params.push(scope.zoneId);
+        } else if (scope.scopeType === "ward") {
+            // Sanitary Inspector: only complaints in the assigned Ward.
+            scopeSql = "AND c.ward_id = ?";
+            params.push(scope.wardId);
         }
+        // Deputy Commissioner city scope intentionally has no additional filter.
 
+        const [rows] = await db.execute(
+            `
+            SELECT
+                c.id,
+                c.complaint_code,
+                c.citizen_user_id,
+                c.complaint_type,
+                c.description,
+                c.location_text,
+                c.ward_id,
+                c.latitude AS complaint_latitude,
+                c.longitude AS complaint_longitude,
+                citizen_profile.address_latitude AS citizen_address_latitude,
+                citizen_profile.address_longitude AS citizen_address_longitude,
+                c.priority,
+                c.status,
+                c.assigned_vehicle_id,
+                c.assigned_driver_id,
+                c.reported_at,
+                c.resolved_at,
+                c.created_at,
+                c.updated_at,
 
-        const [rows] =
-            await db.execute(
-                `
-                SELECT
-                    c.id,
-                    c.complaint_code,
-                    c.citizen_user_id,
-                    c.complaint_type,
-                    c.description,
-                    c.location_text,
-                    c.ward_id,
-                    c.latitude,
-                    c.longitude,
-                    c.priority,
-                    c.status,
-                    c.assigned_vehicle_id,
-                    c.assigned_driver_id,
-                    c.reported_at,
-                    c.resolved_at,
-                    c.created_at,
-                    c.updated_at,
+                w.ward_number,
+                w.ward_code,
+                w.ward_name,
 
-                    w.ward_number,
-                    w.ward_code,
-                    w.ward_name,
+                v.vehicle_number,
 
-                    v.vehicle_number,
+                d.full_name AS driver_name
 
-                    d.full_name AS driver_name
+            FROM complaints c
 
-                FROM complaints c
+            LEFT JOIN wards w
+                ON w.id = c.ward_id
 
-                LEFT JOIN wards w
-                    ON w.id = c.ward_id
+            LEFT JOIN user_profiles citizen_profile
+                ON citizen_profile.user_id = c.citizen_user_id
 
-                LEFT JOIN vehicles v
-                    ON v.id = c.assigned_vehicle_id
+            LEFT JOIN vehicles v
+                ON v.id = c.assigned_vehicle_id
 
-                LEFT JOIN drivers d
-                    ON d.id = c.assigned_driver_id
+            LEFT JOIN drivers d
+                ON d.id = c.assigned_driver_id
 
-                WHERE 1 = 1
+            WHERE 1 = 1
 
-                ${scopeSql}
+            ${scopeSql}
 
-                ORDER BY
-                    c.reported_at DESC
-                `,
-                params
-            );
+            ORDER BY c.reported_at DESC
+            `,
+            params
+        );
 
+        const complaints = rows.map(row => {
+            const mapLocation = resolveComplaintMapLocation({
+                complaintLatitude: row.complaint_latitude,
+                complaintLongitude: row.complaint_longitude,
+                citizenAddressLatitude: row.citizen_address_latitude,
+                citizenAddressLongitude: row.citizen_address_longitude
+            });
+
+            return {
+                databaseId: Number(row.id),
+
+                id: row.complaint_code,
+
+                citizenUserId:
+                    row.citizen_user_id === null
+                        ? null
+                        : Number(row.citizen_user_id),
+
+                type: row.complaint_type,
+
+                description: row.description,
+
+                location: row.location_text,
+
+                ward:
+                    row.ward_id === null
+                        ? null
+                        : {
+                            id: Number(row.ward_id),
+                            number:
+                                row.ward_number === null
+                                    ? null
+                                    : Number(row.ward_number),
+                            code: row.ward_code,
+                            name: row.ward_name
+                        },
+
+                priority: row.priority,
+
+                status: row.status,
+
+                assignedVehicle:
+                    row.assigned_vehicle_id === null
+                        ? null
+                        : {
+                            id: Number(row.assigned_vehicle_id),
+                            number: row.vehicle_number
+                        },
+
+                assignedDriver:
+                    row.assigned_driver_id === null
+                        ? null
+                        : {
+                            id: Number(row.assigned_driver_id),
+                            name: row.driver_name
+                        },
+
+                locationCoordinates: mapLocation
+                    ? {
+                        latitude: mapLocation.latitude,
+                        longitude: mapLocation.longitude
+                    }
+                    : null,
+
+                locationSource: mapLocation?.source || null,
+
+                reportedAt: isoOrNull(row.reported_at),
+
+                resolvedAt: isoOrNull(row.resolved_at),
+
+                createdAt: isoOrNull(row.created_at),
+
+                updatedAt: isoOrNull(row.updated_at)
+            };
+        });
 
         return res.json({
             success: true,
-
-            complaints:
-                rows.map(row => ({
-                    databaseId:
-                        Number(row.id),
-
-                    id:
-                        row.complaint_code,
-
-                    citizenUserId:
-                        row.citizen_user_id === null
-                            ? null
-                            : Number(
-                                row.citizen_user_id
-                            ),
-
-                    type:
-                        row.complaint_type,
-
-                    description:
-                        row.description,
-
-                    location:
-                        row.location_text,
-
-
-                    ward:
-                        row.ward_id === null
-                            ? null
-                            : {
-                                id:
-                                    Number(
-                                        row.ward_id
-                                    ),
-
-                                number:
-                                    row.ward_number === null
-                                        ? null
-                                        : Number(
-                                            row.ward_number
-                                        ),
-
-                                code:
-                                    row.ward_code,
-
-                                name:
-                                    row.ward_name
-                            },
-
-
-                    priority:
-                        row.priority,
-
-                    status:
-                        row.status,
-
-
-                    assignedVehicle:
-                        row.assigned_vehicle_id === null
-                            ? null
-                            : {
-                                id:
-                                    Number(
-                                        row.assigned_vehicle_id
-                                    ),
-
-                                number:
-                                    row.vehicle_number
-                            },
-
-
-                    assignedDriver:
-                        row.assigned_driver_id === null
-                            ? null
-                            : {
-                                id:
-                                    Number(
-                                        row.assigned_driver_id
-                                    ),
-
-                                name:
-                                    row.driver_name
-                            },
-
-
-                    locationCoordinates:
-                        row.latitude === null ||
-                        row.longitude === null
-                            ? null
-                            : {
-                                latitude:
-                                    toNumber(
-                                        row.latitude
-                                    ),
-
-                                longitude:
-                                    toNumber(
-                                        row.longitude
-                                    )
-                            },
-
-
-                    reportedAt:
-                        isoOrNull(
-                            row.reported_at
-                        ),
-
-                    resolvedAt:
-                        isoOrNull(
-                            row.resolved_at
-                        ),
-
-                    createdAt:
-                        isoOrNull(
-                            row.created_at
-                        ),
-
-                    updatedAt:
-                        isoOrNull(
-                            row.updated_at
-                        )
-                }))
+            complaints
         });
 
     } catch (error) {

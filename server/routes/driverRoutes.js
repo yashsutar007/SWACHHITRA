@@ -13,6 +13,7 @@ const {
     updateMyStop,
     reportMyAssignmentDelay,
     reportMyTruckFull,
+    reportMyTruckIssue,
     completeMyAssignment,
     updateMyLocation,
     getMyNotifications,
@@ -50,6 +51,11 @@ router.post(
     "/assignments/:assignmentId/truck-full",
     requireDriverMutationSecurity,
     reportMyTruckFull
+);
+router.post(
+    "/assignments/:assignmentId/vehicle-issue",
+    requireDriverMutationSecurity,
+    reportMyTruckIssue
 );
 router.post(
     "/assignments/:assignmentId/complete",

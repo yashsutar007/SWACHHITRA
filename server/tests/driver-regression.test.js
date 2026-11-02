@@ -470,11 +470,11 @@ test("Driver can report a full truck only for an active owned assignment and the
     assert.match(inspectorClient, /showIncomingNotification\(item, "Inspector update"\)/);
 });
 
-test("Truck-full report does not require a schema migration and avoids duplicate unread reports", () => {
+test("Truck-full report uses vehicle service event history to prevent duplicate reports", () => {
     const controller = read("server/controllers/driverController.js");
-    assert.match(controller, /notification_type = 'truck_full_report'/);
-    assert.match(controller, /AND is_read = FALSE/);
-    assert.match(controller, /A truck-full report for this route is already awaiting Inspector action/);
+    assert.match(controller, /async function hasOpenBlockingServiceEvent\(connection, assignmentId\)/);
+    assert.match(controller, /WHERE assignment_id = \?\s+AND status = 'reported'\s+AND event_type IN \('truck_full', 'vehicle_damaged', 'engine_off'\)/);
+    assert.match(controller, /A truck-full or vehicle-issue report for this assignment is already awaiting Inspector action/);
     assert.match(controller, /Assignment ID: \$\{assignmentId\}/);
 });
 
@@ -561,8 +561,12 @@ test("Inspector route assignment changes notify affected Driver logins and inclu
     assert.match(inspectorController, /async function notifyDriversOfRouteAssignmentChange\(/);
     assert.match(inspectorController, /previousDriverId/);
     assert.match(inspectorController, /nextDriverId/);
-    assert.match(inspectorController, /notification_type = 'truck_full_report'/);
-    assert.match(inspectorController, /This update supports remaining collection after a truck-full report/);
+    const assignmentNoticeBlock = inspectorController.slice(
+        inspectorController.indexOf("async function notifyDriversOfRouteAssignmentChange("),
+        inspectorController.indexOf("async function notifyAssignedDriverOfRoutePlanChange(")
+    );
+    assert.match(assignmentNoticeBlock, /FROM vehicle_service_events[\s\S]*?inspector_user_id = \?[\s\S]*?route_id = \?/);
+    assert.match(assignmentNoticeBlock, /This update supports remaining collection after a reported/);
     assert.match(inspectorController, /'route_assignment_changed', 'high'/);
     assert.match(inspectorController, /if \(assignmentChangeRequested\) \{[\s\S]*?await notifyDriversOfRouteAssignmentChange\(/);
     const directAssignmentBlock = inspectorController.slice(
@@ -597,7 +601,7 @@ test("Route detail and collection-stop changes notify the currently assigned Dri
 
     assert.match(inspectorController, /async function notifyAssignedDriverOfRoutePlanChange\(/);
     assert.match(inspectorController, /Your assigned route .* has changed because/);
-    assert.match(inspectorController, /This change supports remaining collection after a truck-full report/);
+    assert.match(inspectorController, /This change supports remaining collection after a reported vehicle service event/);
     assert.match(inspectorController, /INTERVAL 2 MINUTE/);
 
     const routeUpdateBlock = inspectorController.slice(

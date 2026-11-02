@@ -949,3 +949,49 @@ button:active:not(:disabled),
     .driver-app .driver-notifications-header #driverMarkNotificationsRead:hover:not(:disabled) { transform: none !important; }
 }
 .driver-app #driverNotificationNavCount[hidden] { display: none !important; }
+
+
+/* Driver breakdown reporting controls. */
+.driver-app .driver-issue-type-label {
+    display: grid;
+    gap: 4px;
+    min-width: 145px;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: .05em;
+    text-transform: uppercase;
+}
+.driver-app .driver-issue-type-label select {
+    min-height: 38px;
+    padding: 7px 10px;
+    border: 1px solid #e4b4a8;
+    border-radius: 9px;
+    background: #fff8f6;
+    color: #7b2f27;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: normal;
+    text-transform: none;
+}
+.driver-app .truck-issue-report-button {
+    color: #8d3029;
+    border-color: #e8b7b0;
+    background: #fff0ed;
+    font-weight: 800;
+}
+.driver-app .truck-issue-report-button:hover:not(:disabled),
+.driver-app .truck-issue-report-button:focus-visible {
+    color: #74231e;
+    background: #ffe0dc;
+    border-color: #d98c82;
+}
+.driver-app .truck-issue-report-button:disabled {
+    opacity: .55;
+    cursor: not-allowed;
+}
+@media (max-width: 760px) {
+    .driver-app .driver-issue-type-label { width: 100%; }
+    .driver-app .driver-issue-type-label select { width: 100%; }
+}
