@@ -2548,13 +2548,15 @@ async function getSupervision(req, res) {
                AND w.division_id = ?
                AND w.status = 'active'
 
+            LEFT JOIN (
+                SELECT route_id, MAX(id) AS latest_assignment_id
+                FROM route_assignments
+                WHERE status IN ('assigned', 'active', 'delayed')
+                GROUP BY route_id
+            ) latest_ra
+                ON latest_ra.route_id = r.id
             LEFT JOIN route_assignments ra
-                ON ra.id = (
-                    SELECT MAX(ra2.id)
-                    FROM route_assignments ra2
-                    WHERE ra2.route_id = r.id
-                      AND ra2.status IN ('assigned', 'active', 'delayed')
-                )
+                ON ra.id = latest_ra.latest_assignment_id
 
             LEFT JOIN vehicles v
                 ON v.id = ra.vehicle_id
@@ -2658,22 +2660,24 @@ async function getSupervision(req, res) {
                 ON w.id = d.assigned_ward_id
                AND w.division_id = ?
                AND w.status = 'active'
+            LEFT JOIN (
+                SELECT
+                    ra2.driver_id,
+                    MAX(ra2.id) AS latest_assignment_id
+                FROM route_assignments ra2
+                JOIN routes r2
+                    ON r2.id = ra2.route_id
+                JOIN wards w2
+                    ON w2.id = r2.ward_id
+                   AND w2.division_id = ?
+                   AND w2.status = 'active'
+                WHERE ra2.status IN ('assigned', 'active', 'delayed')
+                  AND r2.status <> 'cancelled'
+                GROUP BY ra2.driver_id
+            ) latest_driver_ra
+                ON latest_driver_ra.driver_id = d.id
             LEFT JOIN route_assignments ra
-                ON ra.driver_id = d.id
-               AND ra.status IN ('assigned', 'active', 'delayed')
-               AND ra.id = (
-                    SELECT MAX(ra2.id)
-                    FROM route_assignments ra2
-                    JOIN routes r2
-                        ON r2.id = ra2.route_id
-                    JOIN wards w2
-                        ON w2.id = r2.ward_id
-                       AND w2.division_id = ?
-                       AND w2.status = 'active'
-                    WHERE ra2.driver_id = d.id
-                      AND ra2.status IN ('assigned', 'active', 'delayed')
-                      AND r2.status <> 'cancelled'
-               )
+                ON ra.id = latest_driver_ra.latest_assignment_id
             LEFT JOIN vehicles v
                 ON v.id = ra.vehicle_id
             LEFT JOIN routes r
@@ -3398,13 +3402,15 @@ async function getMapData(req, res) {
             JOIN wards w
                 ON w.id = r.ward_id
 
+            LEFT JOIN (
+                SELECT route_id, MAX(id) AS latest_assignment_id
+                FROM route_assignments
+                WHERE status IN ('assigned', 'active', 'delayed')
+                GROUP BY route_id
+            ) latest_ra
+                ON latest_ra.route_id = r.id
             LEFT JOIN route_assignments ra
-                ON ra.id = (
-                    SELECT MAX(ra2.id)
-                    FROM route_assignments ra2
-                    WHERE ra2.route_id = r.id
-                      AND ra2.status IN ('assigned', 'active', 'delayed')
-                )
+                ON ra.id = latest_ra.latest_assignment_id
 
             LEFT JOIN vehicles v
                 ON v.id = ra.vehicle_id

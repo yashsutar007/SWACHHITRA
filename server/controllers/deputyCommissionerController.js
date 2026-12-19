@@ -817,16 +817,22 @@ async function getFleetOperations(req, res) {
     const vehicleWhereSql = vehicleConditions.length ? `WHERE ${vehicleConditions.join(" AND ")}` : "";
     const vehicleFromSql = `
         FROM vehicles v
-        LEFT JOIN route_assignments ra
-          ON ra.id = (
-              SELECT ra2.id
-              FROM route_assignments ra2
-              WHERE ra2.vehicle_id = v.id
-                AND ra2.status IN ('assigned', 'active', 'delayed')
-                AND ra2.unassigned_at IS NULL
-              ORDER BY COALESCE(ra2.started_at, ra2.assigned_at) DESC, ra2.id DESC
-              LIMIT 1
-          )
+        LEFT JOIN (
+            SELECT ranked_vehicle_assignments.*
+            FROM (
+                SELECT
+                    ra2.*,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY ra2.vehicle_id
+                        ORDER BY COALESCE(ra2.started_at, ra2.assigned_at) DESC, ra2.id DESC
+                    ) AS assignment_rank
+                FROM route_assignments ra2
+                WHERE ra2.status IN ('assigned', 'active', 'delayed')
+                  AND ra2.unassigned_at IS NULL
+            ) ranked_vehicle_assignments
+            WHERE ranked_vehicle_assignments.assignment_rank = 1
+        ) ra
+            ON ra.vehicle_id = v.id
         LEFT JOIN routes r ON r.id = ra.route_id
         LEFT JOIN wards w ON w.id = r.ward_id
         LEFT JOIN zones z ON z.id = r.zone_id
@@ -853,16 +859,22 @@ async function getFleetOperations(req, res) {
         FROM routes r
         LEFT JOIN wards w ON w.id = r.ward_id
         LEFT JOIN zones z ON z.id = r.zone_id
-        LEFT JOIN route_assignments ra
-          ON ra.id = (
-              SELECT ra2.id
-              FROM route_assignments ra2
-              WHERE ra2.route_id = r.id
-                AND ra2.status IN ('assigned', 'active', 'delayed')
-                AND ra2.unassigned_at IS NULL
-              ORDER BY COALESCE(ra2.started_at, ra2.assigned_at) DESC, ra2.id DESC
-              LIMIT 1
-          )
+        LEFT JOIN (
+            SELECT ranked_route_assignments.*
+            FROM (
+                SELECT
+                    ra2.*,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY ra2.route_id
+                        ORDER BY COALESCE(ra2.started_at, ra2.assigned_at) DESC, ra2.id DESC
+                    ) AS assignment_rank
+                FROM route_assignments ra2
+                WHERE ra2.status IN ('assigned', 'active', 'delayed')
+                  AND ra2.unassigned_at IS NULL
+            ) ranked_route_assignments
+            WHERE ranked_route_assignments.assignment_rank = 1
+        ) ra
+            ON ra.route_id = r.id
         LEFT JOIN vehicles v ON v.id = ra.vehicle_id
         LEFT JOIN drivers d ON d.id = ra.driver_id
     `;

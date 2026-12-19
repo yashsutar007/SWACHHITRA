@@ -742,18 +742,19 @@ function latestAssignmentJoin(
     assignmentAlias = "ra"
 ) {
     return `
-        LEFT JOIN route_assignments ${assignmentAlias}
-            ON ${assignmentAlias}.id = (
-                SELECT ra2.id
-                FROM route_assignments ra2
-                WHERE ra2.${sourceColumn} =
-                    ${sourceAlias}.id
-                  AND ra2.status IN (
-                    '${ACTIVE_ASSIGNMENT_STATUSES.join("','")}'
-                  )
-                ORDER BY ra2.id DESC
-                LIMIT 1
+        LEFT JOIN (
+            SELECT
+                ra2.${sourceColumn} AS source_id,
+                MAX(ra2.id) AS latest_assignment_id
+            FROM route_assignments ra2
+            WHERE ra2.status IN (
+                '${ACTIVE_ASSIGNMENT_STATUSES.join("','")}'
             )
+            GROUP BY ra2.${sourceColumn}
+        ) latest_${assignmentAlias}
+            ON latest_${assignmentAlias}.source_id = ${sourceAlias}.id
+        LEFT JOIN route_assignments ${assignmentAlias}
+            ON ${assignmentAlias}.id = latest_${assignmentAlias}.latest_assignment_id
     `;
 }
 
@@ -770,15 +771,16 @@ function latestRouteAssignmentHistoryJoin(
     assignmentAlias = "ra"
 ) {
     return `
+        LEFT JOIN (
+            SELECT
+                ra2.${sourceColumn} AS source_id,
+                MAX(ra2.id) AS latest_assignment_id
+            FROM route_assignments ra2
+            GROUP BY ra2.${sourceColumn}
+        ) latest_${assignmentAlias}_history
+            ON latest_${assignmentAlias}_history.source_id = ${sourceAlias}.id
         LEFT JOIN route_assignments ${assignmentAlias}
-            ON ${assignmentAlias}.id = (
-                SELECT ra2.id
-                FROM route_assignments ra2
-                WHERE ra2.${sourceColumn} =
-                    ${sourceAlias}.id
-                ORDER BY ra2.id DESC
-                LIMIT 1
-            )
+            ON ${assignmentAlias}.id = latest_${assignmentAlias}_history.latest_assignment_id
     `;
 }
 

@@ -1088,12 +1088,14 @@ async function getCitizenLiveTracking(req, res) {
                 rw.ward_code AS route_ward_code,
                 rw.ward_name AS route_ward_name
             FROM vehicles v
+            INNER JOIN (
+                SELECT vehicle_id, MAX(id) AS latest_assignment_id
+                FROM route_assignments
+                GROUP BY vehicle_id
+            ) latest_ra
+                ON latest_ra.vehicle_id = v.id
             INNER JOIN route_assignments ra
-                ON ra.id = (
-                    SELECT MAX(ra2.id)
-                    FROM route_assignments ra2
-                    WHERE ra2.vehicle_id = v.id
-                )
+                ON ra.id = latest_ra.latest_assignment_id
             INNER JOIN routes r ON r.id = ra.route_id
             INNER JOIN wards rw ON rw.id = r.ward_id AND rw.status = 'active'
             WHERE r.ward_id = ?
